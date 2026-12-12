@@ -397,6 +397,75 @@ export function createRenderer(canvas) {
     ctx.fill();
   }
 
+  // Permanent EXIT marker, drawn above the fog so the goal is findable from the first frame:
+  // unexplored = dim pill, explored but locked = grey pill with a padlock, awake = glowing gold/green.
+  // Static when reduceFlicker is on; otherwise only a gentle breathing glow (never a flash).
+  function drawExitMarker(state, X, Y, c, now, reduceFlicker, rect) {
+    const e = state.level.exit;
+    const px = X(e.x + 0.5);
+    const py = Y(e.y + 0.5);
+    const active = state.exitActive;
+    const idx = e.y * state.level.w + e.x;
+    const lit = state.litCells?.has(`${e.x},${e.y}`) ?? false;
+    const explored = !!state.explored?.[idx] || lit || (state.fog?.[idx] ?? 1) < 0.55;
+    const size = Math.max(11, Math.min(17, c * 0.44));
+    const label = 'EXIT';
+    ctx.font = `800 ${size}px ${UI_FONT}`;
+    const textW = ctx.measureText(label).width;
+    const lockW = active ? 0 : size * 0.95;
+    const padX = size * 0.62;
+    const w = textW + lockW + padX * 2;
+    const h = size * 1.55;
+    let lx = Math.max(rect.ox + w / 2 + 4, Math.min(rect.ox + rect.wpx - w / 2 - 4, px));
+    let ly = Math.max(rect.oy + h / 2 + 4, Math.min(rect.oy + rect.hpx - h / 2 - 4, py - c * 1.05));
+    const pulse = reduceFlicker ? 1 : 0.92 + 0.08 * Math.sin(now * 2.4);
+    ctx.save();
+    if (active) {
+      ctx.shadowColor = 'rgba(255,205,90,0.9)';
+      ctx.shadowBlur = reduceFlicker ? 0 : 12 * pulse;
+    }
+    roundRect(lx - w / 2, ly - h / 2, w, h, h / 2);
+    ctx.globalAlpha = active ? 0.96 : explored ? 0.9 : 0.72;
+    ctx.fillStyle = active ? 'rgba(30,44,18,0.94)' : 'rgba(9,17,25,0.88)';
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = active ? '#9fe870' : explored ? 'rgba(205,222,232,0.85)' : 'rgba(157,179,193,0.65)';
+    ctx.lineWidth = active ? 2 : 1.4;
+    ctx.stroke();
+    // Pointer down toward the buoy.
+    ctx.beginPath();
+    ctx.moveTo(lx - 5, ly + h / 2 - 1);
+    ctx.lineTo(lx + 5, ly + h / 2 - 1);
+    ctx.lineTo(lx, ly + h / 2 + 6);
+    ctx.closePath();
+    ctx.fillStyle = active ? '#9fe870' : 'rgba(157,179,193,0.8)';
+    ctx.fill();
+    // Padlock when the exit has not woken yet.
+    if (!active) {
+      const kx = lx - w / 2 + padX + size * 0.28;
+      const ky = ly;
+      ctx.strokeStyle = explored ? '#c8d6e2' : 'rgba(180,198,212,0.85)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(kx, ky - size * 0.08, size * 0.26, Math.PI, 0);
+      ctx.stroke();
+      ctx.fillStyle = explored ? '#c8d6e2' : 'rgba(180,198,212,0.85)';
+      roundRect(kx - size * 0.36, ky - size * 0.1, size * 0.72, size * 0.58, 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(9,17,25,0.9)';
+      ctx.beginPath();
+      ctx.arc(kx, ky + size * 0.14, size * 0.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = active ? 1 : explored ? 1 : 0.92;
+    ctx.font = `800 ${size}px ${UI_FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = active ? '#ffe29a' : explored ? '#e6f0f6' : '#cfdde8';
+    ctx.fillText(label, lx + lockW / 2, ly + 1);
+    ctx.restore();
+  }
+
   function drawOilCan(x, y, X, Y, c, now) {
     const px = X(x + 0.5);
     const py = Y(y + 0.5);
@@ -1024,6 +1093,9 @@ export function createRenderer(canvas) {
     vg.addColorStop(1, 'rgba(2,6,10,0.42)');
     ctx.fillStyle = vg;
     ctx.fillRect(rect.ox, rect.oy, rect.wpx, rect.hpx);
+
+    // EXIT marker sits on top of fog/mist/vignette: always findable, even unexplored.
+    drawExitMarker(state, X, Y, c, now, reduceFlicker, rect);
     ctx.restore();
 
     // Last-10% urgency: breathing amber/red edge glow (static frame when reduced flicker is on).
@@ -1156,13 +1228,25 @@ export function createRenderer(canvas) {
     }
     const ex = mx + (level.exit.x + 0.5) * cell;
     const ey = my + (level.exit.y + 0.5) * cell;
-    ctx.fillStyle = state.exitActive ? GOLD : '#dfe9f0';
+    // Exit is charted from the start: a large diamond (distinct from the round player dot)
+    // with a dark outline so it reads even on unexplored minimap background.
     ctx.save();
     ctx.translate(ex, ey);
     ctx.rotate(Math.PI / 4);
-    const s = Math.max(2.4, cell * 0.5);
-    ctx.fillRect(-s / 2, -s / 2, s, s);
+    const s = Math.max(4.5, cell * 0.95);
+    ctx.fillStyle = state.exitActive ? GOLD : '#eef6fb';
+    ctx.strokeStyle = state.exitActive ? '#7a5a12' : '#10202e';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.rect(-s / 2, -s / 2, s, s);
+    ctx.fill();
+    ctx.stroke();
     ctx.restore();
+    ctx.strokeStyle = state.exitActive ? 'rgba(255,214,120,0.95)' : 'rgba(220,235,245,0.75)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(ex, ey, Math.max(4, cell * 0.85), 0, Math.PI * 2);
+    ctx.stroke();
     // Player.
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
