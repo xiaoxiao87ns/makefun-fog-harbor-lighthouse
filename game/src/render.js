@@ -2,16 +2,18 @@
 // trail, entities (boat, beacons, gates, bridge, mirrors, wraiths), the lighthouse beam
 // with mirror reflections, creeping fog, drifting mist, then HUD / minimap / menus.
 // Buttons drawn here register rectangles the main loop hit-tests for clicks.
-import { gateOpenAt } from './solver.js';
-import { LANTERN_RADIUS } from './world.js';
+import { bfsDistances, bfsPath, gateOpenAt } from './solver.js';
+import { LANTERN_RADIUS, coverageOf } from './world.js';
 
 const GOLD = '#e8b34b';
 const WARM = '#ffd98a';
 const INK = '#e9eff4';
 const MUTED = '#9db3c1';
 const PANEL = 'rgba(9, 17, 25, 0.86)';
-const UI_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif';
-const SERIF_FONT = 'Georgia, "Songti SC", "STSong", "SimSun", serif';
+const UI_FONT = 'system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+const SERIF_FONT = 'Georgia, "Times New Roman", serif';
+const HUD_H = 64;
+const BANNER_H = 50;
 
 function hash2(x, y) {
   let h = (x * 374761393 + y * 668265263) >>> 0;
@@ -35,6 +37,12 @@ export function createRenderer(canvas) {
   let staticKey = '';
   let fogCanvas = document.createElement('canvas');
   let fogCtx = fogCanvas.getContext('2d');
+  // Juice state: particles, floating labels and trauma shake (all suppressed under Reduce Flicker).
+  let particles = [];
+  let floaters = [];
+  let trauma = 0;
+  let lastNow = 0;
+  let routeCache = { key: '', path: null, distExit: null, distBeacon: null, arrow: '' };
 
   function resize() {
     dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -48,9 +56,8 @@ export function createRenderer(canvas) {
   resize();
 
   function cellPxFor(level) {
-    const hudH = 58;
-    const availW = viewW - 28;
-    const availH = viewH - hudH - 64;
+    const availW = viewW - 20;
+    const availH = viewH - HUD_H - BANNER_H - 12;
     return Math.max(18, Math.min(availW / level.w, availH / level.h));
   }
 
@@ -59,7 +66,7 @@ export function createRenderer(canvas) {
     const wpx = cell * level.w;
     const hpx = cell * level.h;
     const ox = Math.round((viewW - wpx) / 2);
-    const oy = Math.round(58 + (viewH - 58 - 52 - hpx) / 2);
+    const oy = Math.round(HUD_H + Math.max(4, (viewH - HUD_H - BANNER_H - hpx) / 2));
     return { ox, oy, cell, wpx, hpx };
   }
 
@@ -241,6 +248,139 @@ export function createRenderer(canvas) {
     ctx.globalAlpha = 1;
   }
 
+  // ---------- juice: particles, floaters, trauma shake ----------
+  const FX_STYLE = {
+    beacon: { n: 26, color: '255,205,105', trauma: 0.28, label: 'BEACON LIT!', labelColor: '#ffe29a' },
+    exitopen: { n: 34, color: '159,232,112', trauma: 0.34, label: 'EXIT AWAKE!', labelColor: '#c9f7a3' },
+    pickup: { n: 16, color: '255,190,90', trauma: 0.12, label: '+35 OIL', labelColor: '#ffd98a' },
+    freeze: { n: 14, color: '170,220,255', trauma: 0.1, label: 'BEAM HELD', labelColor: '#bfe8ff' },
+    place: { n: 12, color: '230,200,120', trauma: 0.08, label: 'MIRROR SET', labelColor: '#f0dfb8' },
+    rotate: { n: 10, color: '230,200,120', trauma: 0.06, label: 'MIRROR TURNED', labelColor: '#f0dfb8' },
+    retrieve: { n: 8, color: '200,215,225', trauma: 0.05, label: 'MIRROR BACK', labelColor: '#cfdde8' },
+    petrify: { n: 12, color: '180,205,225', trauma: 0.1, label: 'STONE!', labelColor: '#d7e9f5' },
+    hurt: { n: 30, color: '255,130,90', trauma: 0.55, label: 'WASHED BACK! -15 OIL', labelColor: '#ffb08a' },
+    win: { n: 48, color: '255,220,130', trauma: 0.4, label: 'HOME!', labelColor: '#ffe9a8' },
+    lose: { n: 24, color: '255,110,80', trauma: 0.45, label: 'THE STORM BREAKS', labelColor: '#ffab8a' },
+  };
+
+  function spawnFx(fx, reduceFlicker) {
+    const style = FX_STYLE[fx.kind];
+    if (!style) return;
+    if (!reduceFlicker) trauma = Math.min(1, trauma + style.trauma);
+    if (reduceFlicker) {
+      // Calm mode: a single soft ring label, no shake, no particle spray.
+      floaters.push({ x: fx.x, y: fx.y, label: style.label, color: style.labelColor, age: 0, calm: true });
+      return;
+    }
+    for (let i = 0; i < style.n; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 0.6 + Math.random() * 2.4;
+      particles.push({
+        x: fx.x, y: fx.y,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 0.6,
+        age: 0, life: 0.55 + Math.random() * 0.6,
+        color: style.color, size: 0.05 + Math.random() * 0.09,
+      });
+    }
+    if (particles.length > 420) particles.splice(0, particles.length - 420);
+    floaters.push({ x: fx.x, y: fx.y, label: style.label, color: style.labelColor, age: 0, calm: false });
+  }
+
+  function stepFx(dt) {
+    trauma = Math.max(0, trauma - dt * 1.6);
+    for (const pt of particles) {
+      pt.age += dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vy += 2.2 * dt;
+      pt.vx *= 1 - dt * 1.4;
+    }
+    particles = particles.filter((pt) => pt.age < pt.life);
+    for (const fl of floaters) fl.age += dt;
+    floaters = floaters.filter((fl) => fl.age < (fl.calm ? 1.6 : 1.15));
+  }
+
+  function drawFx(X, Y, c, reduceFlicker) {
+    for (const pt of particles) {
+      const t = 1 - pt.age / pt.life;
+      ctx.fillStyle = `rgba(${pt.color},${0.85 * t})`;
+      ctx.beginPath();
+      ctx.arc(X(pt.x), Y(pt.y), Math.max(1, pt.size * c * t), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (const fl of floaters) {
+      const t = fl.calm ? Math.min(1, fl.age / 1.6) : fl.age / 1.15;
+      const rise = fl.calm ? 0 : t * 0.9;
+      const alpha = fl.calm ? 0.9 : Math.min(1, (1 - t) * 1.6);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = `800 ${Math.max(13, c * 0.42)}px ${UI_FONT}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = 'rgba(0,0,0,0.8)';
+      ctx.shadowBlur = 4;
+      ctx.fillStyle = fl.color;
+      ctx.fillText(fl.label, X(fl.x), Y(fl.y - 0.55 - rise));
+      ctx.restore();
+    }
+    void reduceFlicker;
+  }
+
+  // ---------- route hint: BFS distances to the next beacon and the exit (calculable on screen) ----------
+  function hintPassable(level) {
+    return (x, y) => {
+      if (x < 0 || y < 0 || x >= level.w || y >= level.h) return false;
+      const ch = level.rows[y][x];
+      return ch !== '#' && ch !== 'T' && ch !== 'W';
+    };
+  }
+
+  function routeInfo(state) {
+    const level = state.level;
+    const litMask = state.beacons.map((b) => (b.lit ? '1' : '0')).join('');
+    const from = { x: state.player.cellX, y: state.player.cellY };
+    const key = `${level.id}|${from.x},${from.y}|${litMask}|${state.exitActive ? 1 : 0}`;
+    if (routeCache.key === key && routeCache.path) return routeCache;
+    const pass = hintPassable(level);
+    const dist = bfsDistances(level, from, pass);
+    const distExit = dist.get(`${level.exit.x},${level.exit.y}`) ?? null;
+    let target = null;
+    let distBeacon = null;
+    if (!state.exitActive) {
+      for (const b of state.beacons) {
+        if (b.lit) continue;
+        const d = dist.get(`${b.x},${b.y}`);
+        if (d !== undefined && (distBeacon === null || d < distBeacon)) { distBeacon = d; target = { x: b.x, y: b.y }; }
+      }
+    }
+    if (state.exitActive) target = { x: level.exit.x, y: level.exit.y };
+    const path = target ? bfsPath(level, from, target, pass) : null;
+    let arrow = '';
+    if (path && path.length > 1) {
+      const dx = path[1].x - path[0].x;
+      const dy = path[1].y - path[0].y;
+      arrow = dx > 0 ? '→' : dx < 0 ? '←' : dy > 0 ? '↓' : dy < 0 ? '↑' : '';
+    }
+    routeCache = { key, path, distExit, distBeacon, arrow };
+    return routeCache;
+  }
+
+  function drawRouteDots(state, X, Y, c, now, reduceFlicker) {
+    const info = routeInfo(state);
+    if (!info.path || info.path.length < 2) return;
+    const pulse = reduceFlicker ? 0.55 : 0.4 + 0.25 * Math.sin(now * 3.4);
+    ctx.save();
+    ctx.fillStyle = `rgba(255,214,120,${pulse})`;
+    const n = Math.min(9, info.path.length - 1);
+    for (let i = 1; i <= n; i++) {
+      const cell = info.path[i];
+      ctx.beginPath();
+      ctx.arc(X(cell.x + 0.5), Y(cell.y + 0.5), Math.max(2, c * (0.11 - i * 0.006)), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
   // ---------- entity painters (maze pixel space via X/Y helpers) ----------
 
   function drawBoat(state, X, Y, c, now, reduceFlicker) {
@@ -408,7 +548,7 @@ export function createRenderer(canvas) {
     const idx = e.y * state.level.w + e.x;
     const lit = state.litCells?.has(`${e.x},${e.y}`) ?? false;
     const explored = !!state.explored?.[idx] || lit || (state.fog?.[idx] ?? 1) < 0.55;
-    const size = Math.max(11, Math.min(17, c * 0.44));
+    const size = Math.max(13, Math.min(22, c * 0.56));
     const label = 'EXIT';
     ctx.font = `800 ${size}px ${UI_FONT}`;
     const textW = ctx.measureText(label).width;
@@ -425,12 +565,12 @@ export function createRenderer(canvas) {
       ctx.shadowBlur = reduceFlicker ? 0 : 12 * pulse;
     }
     roundRect(lx - w / 2, ly - h / 2, w, h, h / 2);
-    ctx.globalAlpha = active ? 0.96 : explored ? 0.9 : 0.72;
-    ctx.fillStyle = active ? 'rgba(30,44,18,0.94)' : 'rgba(9,17,25,0.88)';
+    ctx.globalAlpha = active ? 0.97 : explored ? 0.94 : 0.88;
+    ctx.fillStyle = active ? 'rgba(30,44,18,0.95)' : explored ? 'rgba(58,38,8,0.92)' : 'rgba(46,32,10,0.9)';
     ctx.fill();
     ctx.shadowBlur = 0;
-    ctx.strokeStyle = active ? '#9fe870' : explored ? 'rgba(205,222,232,0.85)' : 'rgba(157,179,193,0.65)';
-    ctx.lineWidth = active ? 2 : 1.4;
+    ctx.strokeStyle = active ? '#9fe870' : explored ? '#ffd98a' : 'rgba(232,179,75,0.8)';
+    ctx.lineWidth = active ? 2.2 : 1.8;
     ctx.stroke();
     // Pointer down toward the buoy.
     ctx.beginPath();
@@ -438,7 +578,7 @@ export function createRenderer(canvas) {
     ctx.lineTo(lx + 5, ly + h / 2 - 1);
     ctx.lineTo(lx, ly + h / 2 + 6);
     ctx.closePath();
-    ctx.fillStyle = active ? '#9fe870' : 'rgba(157,179,193,0.8)';
+    ctx.fillStyle = active ? '#9fe870' : 'rgba(255,217,138,0.9)';
     ctx.fill();
     // Padlock when the exit has not woken yet.
     if (!active) {
@@ -461,7 +601,7 @@ export function createRenderer(canvas) {
     ctx.font = `800 ${size}px ${UI_FONT}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = active ? '#ffe29a' : explored ? '#e6f0f6' : '#cfdde8';
+    ctx.fillStyle = active ? '#ffe29a' : '#ffd98a';
     ctx.fillText(label, lx + lockW / 2, ly + 1);
     ctx.restore();
   }
@@ -908,6 +1048,7 @@ export function createRenderer(canvas) {
     text('LIGHTHOUSE', cx, viewH * 0.24 + Math.min(58, viewW * 0.06), Math.min(38, viewW * 0.04), GOLD, 'center', 700, SERIF_FONT);
     text('F O G   H A R B O R   L I G H T H O U S E', cx, viewH * 0.24 + Math.min(104, viewW * 0.095), 13, MUTED, 'center', 500);
     text('Light the fog, borrow the beam — light every beacon and sail home through the storm.', cx, viewH * 0.24 + Math.min(136, viewW * 0.12), 15, '#c7d6df');
+    text('18 NIGHTS · 6 MECHANISMS · MAZES UP TO 23×21', cx, viewH * 0.24 + Math.min(164, viewW * 0.145), 14, GOLD, 'center', 800);
     const bw = 230;
     const bx = cx - bw / 2;
     let by = viewH * 0.52;
@@ -1007,8 +1148,15 @@ export function createRenderer(canvas) {
     const Y = (cy) => rect.oy + cy * c;
     const reduceFlicker = view.settings.reduceFlicker;
 
-    // Backdrop behind the maze board.
-    drawHarborBackdrop(now, 0.25);
+    // Backdrop behind the maze board (kept dark so the board fills the frame).
+    drawHarborBackdrop(now, 0.52);
+
+    // Trauma shake: decays with stepFx; never under Reduce Flicker.
+    const shakeAmt = reduceFlicker || view.screen !== 'play' ? 0 : trauma * trauma * 14;
+    const shX = shakeAmt ? (Math.random() * 2 - 1) * shakeAmt : 0;
+    const shY = shakeAmt ? (Math.random() * 2 - 1) * shakeAmt : 0;
+    ctx.save();
+    ctx.translate(shX, shY);
 
     const layer = buildStaticLayer(level, rect);
     ctx.imageSmoothingEnabled = true;
@@ -1094,9 +1242,14 @@ export function createRenderer(canvas) {
     ctx.fillStyle = vg;
     ctx.fillRect(rect.ox, rect.oy, rect.wpx, rect.hpx);
 
+    // Route dots + particles/floaters ride above the fog with the EXIT marker.
+    drawRouteDots(state, X, Y, c, now, reduceFlicker);
+    drawFx(X, Y, c, reduceFlicker);
+
     // EXIT marker sits on top of fog/mist/vignette: always findable, even unexplored.
     drawExitMarker(state, X, Y, c, now, reduceFlicker, rect);
     ctx.restore();
+    ctx.restore(); // trauma shake frame
 
     // Last-10% urgency: breathing amber/red edge glow (static frame when reduced flicker is on).
     {
@@ -1118,10 +1271,11 @@ export function createRenderer(canvas) {
       }
     }
     drawHUD(view, rect, c, now);
+    if (view.screen === 'play') drawBottomBanner(view);
     drawMinimap(view, rect);
     if (view.touchMode && view.screen === 'play') drawTouchControls(view);
     if (state.hintTimer > 0 && view.screen === 'play') {
-      drawToast(level.hint, rect.ox + rect.wpx / 2, viewH - 34);
+      drawToast(level.hint, rect.ox + rect.wpx / 2, viewH - BANNER_H - 24);
     }
     if (view.message) drawToast(view.message, rect.ox + rect.wpx / 2, rect.oy + 30);
   }
@@ -1141,65 +1295,123 @@ export function createRenderer(canvas) {
   function drawHUD(view, rect, c, now) {
     const state = view.state;
     const level = state.level;
-    ctx.fillStyle = 'rgba(7, 13, 20, 0.92)';
-    ctx.fillRect(0, 0, viewW, 52);
-    ctx.fillStyle = 'rgba(232,179,75,0.25)';
-    ctx.fillRect(0, 52, viewW, 1.5);
-    text(`Night ${level.id + 1}: ${level.en ?? level.name}`, 14, 26, 15, INK, 'left', 700);
-    // Oil gauge.
-    const gx = 210;
-    const gy = 19;
-    const gw = 130;
-    text('Oil', gx, 26, 13, MUTED, 'left', 600);
-    roundRect(gx + 38, gy, gw, 14, 7);
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.fillStyle = 'rgba(7, 13, 20, 0.95)';
+    ctx.fillRect(0, 0, viewW, HUD_H);
+    ctx.fillStyle = 'rgba(232,179,75,0.35)';
+    ctx.fillRect(0, HUD_H, viewW, 2);
+    const urgentHud = state.oil <= 10 || state.time >= (level.timeLimit ?? level.par * 2.5) * 0.9;
+    const compact = viewW < 980;
+    // Night label.
+    text(`NIGHT ${level.id + 1}/18`, 14, 20, 12, GOLD, 'left', 800);
+    if (!compact) text(level.en ?? level.name, 14, 44, 16, INK, 'left', 700);
+    // Oil: bar + big percent.
+    const gx = compact ? 130 : 250;
+    const gy = 24;
+    const gw = compact ? 90 : 140;
+    text('OIL', gx, 20, 11, MUTED, 'left', 700);
+    roundRect(gx, gy, gw, 16, 8);
+    ctx.fillStyle = 'rgba(255,255,255,0.09)';
     ctx.fill();
     const low = state.oil < 25;
-    const grad = ctx.createLinearGradient(gx + 38, 0, gx + 38 + gw, 0);
-    if (low) {
-      grad.addColorStop(0, '#ff7a4d');
-      grad.addColorStop(1, '#ffb04d');
-    } else {
-      grad.addColorStop(0, '#c98f2e');
-      grad.addColorStop(1, '#ffd98a');
-    }
+    const grad = ctx.createLinearGradient(gx, 0, gx + gw, 0);
+    if (low) { grad.addColorStop(0, '#ff7a4d'); grad.addColorStop(1, '#ffb04d'); }
+    else { grad.addColorStop(0, '#c98f2e'); grad.addColorStop(1, '#ffd98a'); }
     if (state.oil > 0.5) {
-      roundRect(gx + 38, gy, Math.max(8, (gw * state.oil) / 100), 14, 7);
+      roundRect(gx, gy, Math.max(10, (gw * state.oil) / 100), 16, 8);
       ctx.fillStyle = grad;
       ctx.fill();
     }
+    text(`${Math.round(state.oil)}%`, gx + gw + 10, 33, 21, low ? '#ff9a5c' : INK, 'left', 800);
     if (state.beamFrozen > 0) {
-      text(`Held ${state.beamFrozen.toFixed(1)}s`, gx + 38 + gw + 10, 26, 12.5, GOLD, 'left', 700);
+      text(`HELD ${state.beamFrozen.toFixed(1)}s`, gx + gw + 74, 33, 15, '#bfe8ff', 'left', 800);
     }
-    // Timer, steps, beacons, mirrors.
-    let hx = gx + 38 + gw + 130;
-    if (state.beamFrozen <= 0) hx = gx + 38 + gw + 86;
-    const urgentHud = state.oil <= 10 || state.time >= (level.timeLimit ?? level.par * 2.5) * 0.9;
-    text(`Time ${formatTime(state.time)}`, hx, 26, urgentHud ? 19 : 15, urgentHud ? '#ff9a5c' : INK, 'left', 700);
-    hx += 96;
-    text(`Steps ${state.steps}`, hx, 26, 15, INK, 'left', 700);
-    hx += 86;
+    // Big-number stats: TIME / STEPS / BEACONS (+ checklist dots) / CHART %.
+    let hx = gx + gw + (state.beamFrozen > 0 ? 190 : 118);
+    const stat = (label, value, color, w) => {
+      text(label, hx, 15, 10.5, MUTED, 'left', 700);
+      text(value, hx, 39, 23, color, 'left', 800);
+      hx += w;
+    };
+    stat('TIME', formatTime(state.time), urgentHud ? '#ff9a5c' : INK, compact ? 86 : 104);
+    stat('STEPS', String(state.steps), INK, compact ? 76 : 92);
     const litCount = state.beacons.filter((b) => b.lit).length;
-    text(`Beacons ${litCount}/${state.beacons.length}`, hx, 26, 15, litCount === state.beacons.length ? GOLD : INK, 'left', 700);
-    hx += 92;
-    text(`Mirrors ×${state.mirrorsCarried}`, hx, 26, 15, INK, 'left', 700);
+    stat('BEACONS', `${litCount}/${state.beacons.length}`, litCount === state.beacons.length ? GOLD : INK, compact ? 86 : 104);
+    // Beacon checklist dots under the count.
+    const dotY = 58;
+    state.beacons.forEach((b, i) => {
+      ctx.fillStyle = b.lit ? GOLD : 'rgba(157,179,193,0.4)';
+      ctx.beginPath();
+      ctx.arc(hx - (compact ? 86 : 104) + 6 + i * 16, dotY, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    const chartPct = Math.round(coverageOf(state) * 100);
+    stat('CHART', `${chartPct}%`, INK, compact ? 80 : 96);
+    if (!compact && level.mirrors > 0) stat('MIRRORS', `×${state.mirrorsCarried}`, INK, 92);
     // Pause and mute buttons at the right edge.
-    button('pause-btn', '❚❚', viewW - 124, 10, 40, 32);
-    button('mute-btn', view.settings.muted ? 'SFX Off' : 'SFX On', viewW - 78, 10, 70, 32);
+    button('pause-btn', '❚❚', viewW - 124, 14, 40, 36);
+    button('mute-btn', view.settings.muted ? 'SFX Off' : 'SFX On', viewW - 78, 14, 70, 36);
     void rect;
     void c;
     void now;
   }
 
+  function mechanismLine(state) {
+    const level = state.level;
+    if (state.beamFrozen > 0) return `BEAM HELD ${state.beamFrozen.toFixed(1)}s`;
+    if (state.exitActive) return 'EXIT BUOY AWAKE — SAIL HOME';
+    if (level.dualBeam) return 'TWIN BEAMS 90° APART — MIRRORS BEND BOTH';
+    if (level.bridge) return 'FERRY RIDES THE CHANNEL — STEP ABOARD';
+    if (level.gates.length > 0) return 'TIDE GATE RING COUNTS DOWN TO THE SWING';
+    if (level.wraithSpawns.length > 0) return 'BEAM TURNS WRAITHS TO STONE';
+    if (level.mirrors > 0) return 'MIRROR BENDS THE BEAM 90° INTO DEAD ENDS';
+    return 'LANTERN LIGHT BURNS THE FOG BACK';
+  }
+
+  function drawBottomBanner(view) {
+    const state = view.state;
+    const y = viewH - BANNER_H;
+    const grad = ctx.createLinearGradient(0, y, 0, viewH);
+    grad.addColorStop(0, '#e08a2e');
+    grad.addColorStop(1, '#b45a1b');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, y, viewW, BANNER_H);
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.fillRect(0, y, viewW, 2);
+    const info = routeInfo(state);
+    const chartPct = Math.round(coverageOf(state) * 100);
+    let main;
+    if (state.exitActive) {
+      main = `EXIT ${info.distExit ?? '—'} STEPS HOME · CHARTED ${chartPct}%`;
+    } else if (info.distBeacon !== null && info.distBeacon !== undefined) {
+      main = `NEXT BEACON ${info.distBeacon} STEPS ${info.arrow} · EXIT ${info.distExit ?? '—'} STEPS · CHARTED ${chartPct}%`;
+    } else {
+      main = `CHARTED ${chartPct}% · ${mechanismLine(state)}`;
+    }
+    const size = viewW < 900 ? 15 : 19;
+    ctx.font = `800 ${size}px ${UI_FONT}`;
+    const tw = ctx.measureText(main).width;
+    const mech = mechanismLine(state);
+    ctx.font = `700 ${Math.max(12, size - 4)}px ${UI_FONT}`;
+    const mw = ctx.measureText(mech).width;
+    const total = tw + (state.exitActive ? 0 : mw + 22);
+    let cx = (viewW - total) / 2;
+    text(main, cx, y + BANNER_H / 2 + 1, size, '#fff6e0', 'left', 800);
+    cx += tw;
+    if (!state.exitActive) {
+      text('·', cx + 11, y + BANNER_H / 2 + 1, size, '#ffe2b0', 'center', 800);
+      text(mech, cx + 22, y + BANNER_H / 2 + 1, Math.max(12, size - 4), '#ffe9c4', 'left', 700);
+    }
+  }
+
   function drawMinimap(view, rect) {
     const state = view.state;
     const level = state.level;
-    const cell = Math.max(4, Math.min(9, 150 / Math.max(level.w, level.h)));
+    const cell = Math.max(4, Math.min(11, 176 / Math.max(level.w, level.h)));
     const mw = cell * level.w;
     const mh = cell * level.h;
     const mx = viewW - mw - 14;
-    const my = 62;
-    roundRect(mx - 8, my - 8, mw + 16, mh + 16, 8);
+    const my = HUD_H + 10;
+    roundRect(mx - 8, my - 8, mw + 16, mh + 40, 8);
     ctx.fillStyle = 'rgba(7, 13, 20, 0.78)';
     ctx.fill();
     ctx.strokeStyle = 'rgba(157,179,193,0.35)';
@@ -1252,6 +1464,9 @@ export function createRenderer(canvas) {
     ctx.beginPath();
     ctx.arc(mx + state.player.x * cell, my + state.player.y * cell, Math.max(2, cell * 0.36), 0, Math.PI * 2);
     ctx.fill();
+    // Charted percentage, big enough to read at thumbnail size.
+    const chartPct = Math.round(coverageOf(state) * 100);
+    text(`CHARTED ${chartPct}%`, mx + mw / 2, my + mh + 20, 15, GOLD, 'center', 800);
   }
 
   function drawTouchControls(view) {
@@ -1332,7 +1547,17 @@ export function createRenderer(canvas) {
     ctx.strokeStyle = 'rgba(232,179,75,0.75)';
     ctx.lineWidth = 1.8;
     ctx.stroke();
-    text('NIGHT COMPLETE', viewW / 2, y + 46, 28, '#f3e9d2', 'center', 700, SERIF_FONT);
+    // Victory ribbon across the panel top.
+    ctx.save();
+    roundRect(x + 10, y + 10, w - 20, 52, 10);
+    ctx.clip();
+    const ribbon = ctx.createLinearGradient(x, y, x, y + 62);
+    ribbon.addColorStop(0, '#e08a2e');
+    ribbon.addColorStop(1, '#b45a1b');
+    ctx.fillStyle = ribbon;
+    ctx.fillRect(x + 10, y + 10, w - 20, 52);
+    ctx.restore();
+    text('NIGHT COMPLETE', viewW / 2, y + 37, 27, '#fff6e0', 'center', 800, SERIF_FONT);
     text(`Night ${view.state.level.id + 1}: ${view.state.level.en ?? view.state.level.name}`, viewW / 2, y + 82, 15, MUTED);
     // Stars pop in sequence.
     const elapsed = Math.max(0, now - (view.clearAt ?? now));
@@ -1372,6 +1597,52 @@ export function createRenderer(canvas) {
     if (!hasNext) text('The storm has passed; Fog Harbor burns bright again.', viewW / 2, y + 404, 13, MUTED);
   }
 
+  function drawLost(view, now) {
+    ctx.fillStyle = 'rgba(10, 6, 4, 0.72)';
+    ctx.fillRect(0, 0, viewW, viewH);
+    const state = view.state;
+    const w = Math.min(440, viewW - 40);
+    const h = 420;
+    const x = (viewW - w) / 2;
+    const y = (viewH - h) / 2;
+    roundRect(x, y, w, h, 16);
+    ctx.fillStyle = PANEL;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,140,90,0.75)';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.save();
+    roundRect(x + 10, y + 10, w - 20, 52, 10);
+    ctx.clip();
+    const ribbon = ctx.createLinearGradient(x, y, x, y + 62);
+    ribbon.addColorStop(0, '#c2543a');
+    ribbon.addColorStop(1, '#8a3220');
+    ctx.fillStyle = ribbon;
+    ctx.fillRect(x + 10, y + 10, w - 20, 52);
+    ctx.restore();
+    text('THE STORM BREAKS', viewW / 2, y + 37, 26, '#ffe9dc', 'center', 800, SERIF_FONT);
+    text(`Night ${state.level.id + 1}: ${state.level.en ?? state.level.name} — lost to the fog.`, viewW / 2, y + 84, 15, MUTED);
+    const litCount = state.beacons.filter((b) => b.lit).length;
+    const rows = [
+      ['Time Survived', formatTime(state.time)],
+      ['Steps', String(state.steps)],
+      ['Beacons Lit', `${litCount}/${state.beacons.length}`],
+      ['Wake Charted', `${Math.round(coverageOf(state) * 100)}%`],
+    ];
+    let ry = y + 132;
+    for (const [label, value] of rows) {
+      text(label, x + 54, ry, 15, MUTED, 'left', 600);
+      text(value, x + w - 54, ry, 17, INK, 'right', 700);
+      ry += 34;
+    }
+    text('The harbor keeps its secrets tonight. Sail the same night again.', viewW / 2, y + 284, 13.5, '#c7d6df');
+    const bw = 200;
+    const bx = viewW / 2 - bw / 2;
+    button('restart', 'Retry This Night', bx, y + 306, bw, 46, true);
+    button('to-select', 'Choose Night', bx, y + 362, bw, 42);
+    void now;
+  }
+
   function hitTest(x, y) {
     for (let i = buttons.length - 1; i >= 0; i--) {
       const b = buttons[i];
@@ -1387,6 +1658,9 @@ export function createRenderer(canvas) {
   function draw(view) {
     buttons = [];
     const now = view.now;
+    const dt = lastNow ? Math.min(0.05, Math.max(0, now - lastNow)) : 0;
+    lastNow = now;
+    stepFx(dt);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.imageSmoothingEnabled = true;
     if (view.screen === 'title') drawTitle(view, now);
@@ -1395,8 +1669,9 @@ export function createRenderer(canvas) {
       drawScene(view, now);
       if (view.screen === 'pause') drawPause(view, now);
       else if (view.screen === 'clear') drawClear(view, now);
+      else if (view.screen === 'lost') drawLost(view, now);
     }
   }
 
-  return { draw, hitTest, resize, get buttons() { return buttons; } };
+  return { draw, hitTest, resize, spawnFx, get buttons() { return buttons; } };
 }
