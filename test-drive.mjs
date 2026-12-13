@@ -55,7 +55,7 @@ for (let i = 0; i < 18; i++) driveLevel(i);
 // Wraith penalty: an active wraith touching the boat sends it back to start and costs oil.
 // The beam is pinned pointing away from the wraith's cell so it stays unlit (active).
 {
-  const level = getLevel(6); // 雾魅
+  const level = getLevel(6); // Night 7: Wraiths in the Fog
   const state = createWorld(level);
   const wr = state.wraiths[0];
   wr.x = state.player.x + 0.4;
@@ -80,7 +80,7 @@ for (let i = 0; i < 18; i++) driveLevel(i);
 
 // Freeze + mirror: frozen beam holds angle; placed mirror reflects into lit set.
 {
-  const level = getLevel(2); // 铜镜折射
+  const level = getLevel(2); // Night 3: Mirrorworks
   const state = createWorld(level);
   stepWorld(state, { moveX: 0, moveY: 0, freeze: true }, DT);
   const froze = state.beamFrozen > 0;
@@ -91,6 +91,21 @@ for (let i = 0; i < 18; i++) driveLevel(i);
   const placed = state.mirrorsPlaced.size === 1 && state.mirrorsCarried === level.mirrors - 1;
   console.log(`freeze+mirror: froze=${froze} angleHeld=${held} mirrorPlaced=${placed}`);
   if (!froze || !held || !placed) failures++;
+}
+
+// Storm timeout: running the clock past the limit settles the night as lost.
+{
+  const level = getLevel(0);
+  const state = createWorld(level);
+  state.time = level.timeLimit - 0.01;
+  let lost = false;
+  for (let i = 0; i < 120 && !lost; i++) {
+    stepWorld(state, { moveX: 0, moveY: 0 }, DT);
+    if (state.events.includes('lose')) lost = true;
+    state.events.length = 0;
+  }
+  console.log(`storm-timeout: lostEvent=${lost} lost=${state.lost}`);
+  if (!lost || !state.lost) failures++;
 }
 
 const rows = validateAllLevels();
