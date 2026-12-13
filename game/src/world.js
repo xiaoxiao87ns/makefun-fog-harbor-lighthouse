@@ -23,10 +23,14 @@ export function createWorld(level) {
     steps: 0,
     oil: 100,
     won: false,
+    lost: false,
     winStats: null,
+    fx: [],
     player: {
       x: level.start.x + 0.5,
       y: level.start.y + 0.5,
+      vx: 0,
+      vy: 0,
       angle: -Math.PI / 2,
       cellX: level.start.x,
       cellY: level.start.y,
@@ -233,6 +237,7 @@ function placeOrRetrieveMirror(state) {
     state.mirrorsPlaced.delete(ck);
     state.mirrorsCarried += 1;
     state.events.push('retrieve');
+    state.fx.push({ kind: 'retrieve', x: cx + 0.5, y: cy + 0.5 });
     return;
   }
   const ch = cellAt(state, cx, cy);
@@ -240,6 +245,7 @@ function placeOrRetrieveMirror(state) {
     state.mirrorsPlaced.set(ck, '/');
     state.mirrorsCarried -= 1;
     state.events.push('place');
+    state.fx.push({ kind: 'place', x: cx + 0.5, y: cy + 0.5 });
   } else {
     state.events.push('deny');
   }
@@ -252,12 +258,14 @@ function rotateMirror(state) {
   if (state.mirrorsPlaced.has(ck)) {
     state.mirrorsPlaced.set(ck, state.mirrorsPlaced.get(ck) === '/' ? '\\' : '/');
     state.events.push('rotate');
+    state.fx.push({ kind: 'rotate', x: cx + 0.5, y: cy + 0.5 });
   } else if (state.mirrorsCarried > 0) {
     const ch = cellAt(state, cx, cy);
     if (ch === '.' || ch === 'o' || ch === 'B' || ch === 'S') {
       state.mirrorsPlaced.set(ck, '\\');
       state.mirrorsCarried -= 1;
       state.events.push('place');
+      state.fx.push({ kind: 'place', x: cx + 0.5, y: cy + 0.5 });
     } else {
       state.events.push('deny');
     }
@@ -291,7 +299,7 @@ export function coverageOf(state) {
  * last three are edge-triggered booleans for this step. Events accumulate in state.events.
  */
 export function stepWorld(state, input, dt) {
-  if (state.won) return;
+  if (state.won || state.lost) return;
   const level = state.level;
   const { w, h } = level;
   state.t += dt;
@@ -299,9 +307,18 @@ export function stepWorld(state, input, dt) {
   state.hintTimer = Math.max(0, state.hintTimer - dt);
   state.invuln = Math.max(0, state.invuln - dt);
   state.exitTouchCooldown = Math.max(0, state.exitTouchCooldown - dt);
+  // Storm timeout: the night is lost and the results panel settles it.
+  const limit = level.timeLimit ?? level.par * 2.5;
+  if (state.time >= limit && !state.lost) {
+    state.lost = true;
+    state.events.push('lose');
+    state.fx.push({ kind: 'lose', x: state.player.x, y: state.player.y });
+    return;
+  }
   if (input.freeze && state.beamFrozen <= 0 && state.oil > 2) {
     state.beamFrozen = FREEZE_SECONDS;
     state.events.push('freeze');
+    state.fx.push({ kind: 'freeze', x: state.player.x, y: state.player.y });
   }
   if (input.place) placeOrRetrieveMirror(state);
   if (input.rotate) rotateMirror(state);
@@ -323,18 +340,29 @@ export function stepWorld(state, input, dt) {
     }
   }
 
-  // Boat movement.
+  // Boat movement with a touch of inertia: velocity eases toward the helm direction,
+  // so the boat glides into stops and swings instead of snapping cell to cell.
   const p = state.player;
   const mx = input.moveX ?? 0;
   const my = input.moveY ?? 0;
   const mag = Math.hypot(mx, my);
   p.moving = mag > 0.01;
-  p.speed = p.moving ? PLAYER_SPEED * Math.min(1, mag) : 0;
-  if (p.moving) {
-    const nx = (mx / mag) * Math.min(1, mag);
-    const ny = (my / mag) * Math.min(1, mag);
-    moveCircle(state, p, nx * PLAYER_SPEED * dt, ny * PLAYER_SPEED * dt, PLAYER_RADIUS);
-    p.angle = Math.atan2(my, mx);
+  const wantVx = p.moving ? (mx / mag) * Math.min(1, mag) * PLAYER_SPEED : 0;
+  const wantVy = p.moving ? (my / mag) * Math.min(1, mag) * PLAYER_SPEED : 0;
+  const ease = Math.min(1, dt * 9);
+  p.vx += (wantVx - p.vx) * ease;
+  p.vy += (wantVy - p.vy) * ease;
+  if (Math.abs(p.vx) < 0.01 && !p.moving) p.vx = 0;
+  if (Math.abs(p.vy) < 0.01 && !p.moving) p.vy = 0;
+  p.speed = Math.hypot(p.vx, p.vy);
+  if (p.speed > 0.02) {
+    moveCircle(state, p, p.vx * dt, p.vy * dt, PLAYER_RADIUS);
+    // Bow turns smoothly toward travel direction (shortest arc).
+    const targetAngle = Math.atan2(p.vy, p.vx);
+    let diff = targetAngle - p.angle;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    p.angle += diff * Math.min(1, dt * 10);
     state.rippleTimer -= dt;
     if (state.rippleTimer <= 0) {
       state.ripples.push({ x: p.x, y: p.y, age: 0 });
@@ -401,10 +429,12 @@ export function stepWorld(state, input, dt) {
     if (!b.lit && Math.hypot(p.x - (b.x + 0.5), p.y - (b.y + 0.5)) < 0.62) {
       b.lit = true;
       state.events.push('beacon');
+      state.fx.push({ kind: 'beacon', x: b.x + 0.5, y: b.y + 0.5 });
       revealAt(state, b.x + 0.5, b.y + 0.5, 2.4);
       if (state.beacons.every((bb) => bb.lit) && !state.exitActive) {
         state.exitActive = true;
         state.events.push('exitopen');
+        state.fx.push({ kind: 'exitopen', x: level.exit.x + 0.5, y: level.exit.y + 0.5 });
       }
     }
   }
@@ -413,6 +443,7 @@ export function stepWorld(state, input, dt) {
       o.taken = true;
       state.oil = Math.min(100, state.oil + 35);
       state.events.push('pickup');
+      state.fx.push({ kind: 'pickup', x: o.x + 0.5, y: o.y + 0.5 });
     }
   }
 
@@ -424,7 +455,7 @@ export function stepWorld(state, input, dt) {
     const inBeam = lit.has(key(wcx, wcy));
     const nearLantern = Math.hypot(wr.x - p.x, wr.y - p.y) <= PETRIFY_RADIUS;
     const nowStone = inBeam;
-    if (nowStone && !wr.petrified) state.events.push('petrify');
+    if (nowStone && !wr.petrified) { state.events.push('petrify'); state.fx.push({ kind: 'petrify', x: wr.x, y: wr.y }); }
     wr.petrified = nowStone;
     if (!wr.petrified) {
       wr.wanderA += dt * 0.9;
@@ -445,7 +476,10 @@ export function stepWorld(state, input, dt) {
       p.cellY = state.startCell.y;
       state.oil = Math.max(0, state.oil - 15);
       state.invuln = 2.5;
+      p.vx = 0;
+      p.vy = 0;
       state.events.push('hurt');
+      state.fx.push({ kind: 'hurt', x: state.startCell.x + 0.5, y: state.startCell.y + 0.5 });
     }
   }
 
@@ -461,6 +495,7 @@ export function stepWorld(state, input, dt) {
         stars: computeStars(state),
       };
       state.events.push('win');
+      state.fx.push({ kind: 'win', x: level.exit.x + 0.5, y: level.exit.y + 0.5 });
     } else if (state.exitTouchCooldown <= 0) {
       state.events.push('exitlocked');
       state.exitTouchCooldown = 4;
