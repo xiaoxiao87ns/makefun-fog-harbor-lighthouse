@@ -17,12 +17,22 @@ function plainPassable(level) {
 
 function explorePath(state, path, fraction) {
   const take = Math.max(1, Math.floor(path.length * fraction));
+  const { w, h } = state.level;
   for (let i = 0; i < take; i++) {
     const c = path[i];
-    const idx = c.y * state.level.w + c.x;
+    const idx = c.y * w + c.x;
     state.explored[idx] = 1;
     state.fog[idx] = 0.05;
     state.trail[idx] = 0.25 + 0.75 * (i / Math.max(1, take - 1));
+    // Lantern pool around the wake: neighbouring lanes read as charted water, not black fog.
+    for (let y = c.y - 1; y <= c.y + 1; y++) {
+      for (let x = c.x - 1; x <= c.x + 1; x++) {
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        const ni = y * w + x;
+        state.explored[ni] = 1;
+        state.fog[ni] = Math.min(state.fog[ni], 0.16);
+      }
+    }
   }
   return path[Math.min(take - 1, path.length - 1)];
 }
@@ -87,63 +97,61 @@ function setPlayer(state, cell) {
 }
 
 function stageCover() {
-  const level = getLevel(3);
+  // Cover = mid-game climax on the wide Night 11 board (21x17): two beacons already lit,
+  // the held beam bending off a bronze mirror across the lanes, wake charted behind the
+  // boat, EXIT marked gold from the first frame. Mirror placement is verified against the
+  // real castBeam (a genuine reflection with a long lit run), never just drawn on.
+  const level = getLevel(10);
   const state = createWorld(level);
   const pass = plainPassable(level);
-  const path = bfsPath(level, level.start, level.beacons[0], pass) ?? [level.start];
-  const here = explorePath(state, path, 0.72);
+  // Sail start -> beacon 0 -> part-way to beacon 1, lighting the first two beacons.
+  const leg1 = bfsPath(level, level.start, level.beacons[0], pass) ?? [level.start];
+  const leg2 = bfsPath(level, level.beacons[0], level.beacons[1], pass) ?? [level.beacons[0]];
+  const full = [...leg1, ...leg2.slice(1)];
+  const here = explorePath(state, full, 0.62);
   setPlayer(state, here);
-  state.player.angle = Math.atan2(here.y - path[Math.max(0, path.length - 8)].y, here.x - path[Math.max(0, path.length - 8)].x);
-  // Place a mirror on a clear tower ray whose reflection runs at least 3 cells.
+  state.player.angle = Math.atan2(here.y - full[Math.max(0, full.length - 8)].y, here.x - full[Math.max(0, full.length - 8)].x);
+  state.beacons[0].lit = true;
+  state.beacons[1].lit = true;
+  // Verify a mirror reflection with the real beam cast: prefer one that also lights a
+  // third beacon or a long run of cells, at a mid-range distance from the tower.
   const tower = level.tower;
-  const candidates = [];
-  for (let y = 1; y < level.h - 1; y++) {
-    for (let x = 1; x < level.w - 1; x++) {
-      if (!pass(x, y) || (x === level.start.x && y === level.start.y)) continue;
-      candidates.push({ x, y, d: Math.hypot(x - tower.x, y - tower.y) });
-    }
-  }
-  candidates.sort((a, b) => Math.abs(a.d - 8) - Math.abs(b.d - 8));
-  let mirrorCell = null;
-  let mirrorAngle = 0;
-  let mirrorOrient = '/';
-  for (const cand of candidates) {
-    const ang = Math.atan2(cand.y + 0.5 - (tower.y + 0.5), cand.x + 0.5 - (tower.x + 0.5));
-    if (!lineClear(level, tower.x + 0.5, tower.y + 0.5, cand.x + 0.5, cand.y + 0.5)) continue;
-    const dir = { x: Math.cos(ang), y: Math.sin(ang) };
-    for (const orient of ['/', '\\']) {
-      const refl = reflectDir(dir.x, dir.y, orient);
-      let run = 0;
-      let px = cand.x + 0.5;
-      let py = cand.y + 0.5;
-      for (let i = 0; i < 48; i++) {
-        px += refl.x * 0.25;
-        py += refl.y * 0.25;
-        const ch = cellChar(level, Math.floor(px), Math.floor(py));
-        if (ch === '#' || ch === 'T') break;
-        run += 0.25;
-      }
-      if (run >= 1.8) {
-        mirrorCell = cand;
-        mirrorAngle = ang;
-        mirrorOrient = orient;
-        break;
+  let best = null;
+  for (let my = 1; my < level.h - 1; my++) {
+    for (let mx = 1; mx < level.w - 1; mx++) {
+      if (!pass(mx, my)) continue;
+      if (mx === here.x && my === here.y) continue;
+      const distTower = Math.hypot(mx - tower.x, my - tower.y);
+      if (distTower < 3.5 || distTower > 13) continue;
+      for (const orient of ['/', '\\']) {
+        for (const ang of [0, Math.PI / 2, Math.PI, -Math.PI / 2, Math.PI / 4, -Math.PI / 4, (3 * Math.PI) / 4, (-3 * Math.PI) / 4]) {
+          state.mirrorsPlaced.clear();
+          state.mirrorsPlaced.set(`${mx},${my}`, orient);
+          state.oil = 100;
+          const cast = castBeam(state, ang);
+          if (cast.points.length < 3) continue;
+          const lightsBeacon = state.beacons.some((b) => !b.lit && cast.lit.has(`${b.x},${b.y}`));
+          const score = cast.lit.size + (lightsBeacon ? 40 : 0) - Math.abs(distTower - 8);
+          if (!best || score > best.score) best = { mx, my, orient, ang, score };
+        }
       }
     }
-    if (mirrorCell) break;
   }
-  if (mirrorCell) {
-    state.mirrorsPlaced.set(`${mirrorCell.x},${mirrorCell.y}`, mirrorOrient);
+  if (best) {
+    state.mirrorsPlaced.clear();
+    state.mirrorsPlaced.set(`${best.mx},${best.my}`, best.orient);
     state.mirrorsCarried = Math.max(0, level.mirrors - 1);
-    state.beamAngle = mirrorAngle;
+    state.beamAngle = best.ang;
   } else {
-    state.beamAngle = Math.atan2(here.y - tower.y, here.x - tower.x);
+    state.beamAngle = Math.atan2(here.y - (tower.y + 0.5), here.x - (tower.x + 0.5));
   }
+  state.hintTimer = 0;
   state.beamFrozen = 3.2;
-  state.oil = 78;
-  state.time = 41;
-  state.steps = 87;
-  finalizeBeam(state);
+  state.oil = 74;
+  state.time = 97;
+  state.steps = 164;
+  const lit = finalizeBeam(state);
+  for (const wr of state.wraiths) wr.petrified = lit.has(`${Math.floor(wr.x)},${Math.floor(wr.y)}`);
   return { state, screen: 'play' };
 }
 
@@ -184,6 +192,11 @@ function stageMirror() {
   }
   const path = bfsPath(level, level.start, { x: state.player.cellX, y: state.player.cellY }, pass) ?? [level.start];
   explorePath(state, path, 0.85);
+  // Chart a wider wake behind the staged moment so the maze reads at thumbnail size.
+  const wide = bfsPath(level, level.start, level.beacons[0], pass);
+  if (wide) explorePath(state, wide, 0.9);
+  const wide2 = bfsPath(level, level.beacons[0], level.exit, pass);
+  if (wide2) explorePath(state, wide2, 0.45);
   if (level.gates[0]) {
     const g = level.gates[0];
     for (let y = g.y - 1; y <= g.y + 1; y++) {
@@ -195,10 +208,12 @@ function stageMirror() {
       }
     }
   }
+  state.hintTimer = 0;
   state.beamFrozen = 3.5;
   state.oil = 64;
   state.time = 58;
   state.steps = 112;
+  if (state.beacons[0]) state.beacons[0].lit = true;
   finalizeBeam(state);
   return { state, screen: 'play' };
 }
@@ -231,6 +246,7 @@ function stageWraith() {
   } else {
     state.beamAngle = Math.atan2(here.y - tower.y, here.x - tower.x);
   }
+  state.hintTimer = 0;
   state.beamFrozen = 3.5;
   state.oil = 52;
   state.time = 141;
