@@ -1,6 +1,8 @@
 // Timing rules shared by the world and the solvability checker, plus a BFS solver that proves
 // every level can be finished: from the start cell, visiting every beacon (the exit only opens
-// then) and reaching the exit, waiting out tide gates and riding the moving bridge if needed.
+// then) and reaching the exit, waiting out tide gates, riding the moving bridge, fetching the
+// brass key before its chain gate, and sailing currents / whirlpools (which push but never
+// block) if needed.
 // Time is stepped at 1 s in the solver (an approximation of the continuous game clock), so the
 // phase count is the lcm of the gate period and the bridge cycle, both whole seconds here.
 
@@ -47,9 +49,10 @@ export function gateAt(level, x, y) {
 
 /** Can the boat occupy (x,y) at time t? Walls, the tower and open water block; a tide gate
  *  blocks only while closed; the bridge deck cell is solid ground under the player's feet. */
-export function passableAt(level, x, y, t) {
+export function passableAt(level, x, y, t, hasKey = false) {
   const ch = cellChar(level, x, y);
   if (ch === '#' || ch === 'T') return false;
+  if (ch === 'K') return hasKey; // chain gate: locked until the brass key is carried in
   if (ch === 'W') {
     if (!level.bridge) return false;
     const c = bridgeCellAt(level.bridge, t);
@@ -76,21 +79,24 @@ function phaseCountFor(level) {
  * passable (they can always be lit to stone or walked around), mirrors are not needed for
  * reachability. Returns { solvable, path } where path is a list of {x, y, t} when asked.
  */
-export function solveLevel(level, wantPath = false) {
+export function solveLevel(level, wantPath = false, opts = {}) {
+  const from = opts.from ?? level.start;
   const { w, h } = level;
   const phases = phaseCountFor(level);
   const beaconIndex = new Map(level.beacons.map((b, i) => [`${b.x},${b.y}`, i]));
   const fullMask = (1 << level.beacons.length) - 1;
-  const startMask = beaconIndex.has(`${level.start.x},${level.start.y}`)
-    ? 1 << beaconIndex.get(`${level.start.x},${level.start.y}`)
-    : 0;
-  const keyOf = (x, y, phase, mask) => (((mask * phases) + phase) * h + y) * w + x;
+  let startMask = opts.mask ?? 0;
+  if (beaconIndex.has(`${from.x},${from.y}`)) startMask |= 1 << beaconIndex.get(`${from.x},${from.y}`);
+  const keyCells = new Set((level.keys ?? []).map((c) => `${c.x},${c.y}`));
+  const keyOf = (x, y, phase, mask, hasKey) => ((((mask * 2 + hasKey) * phases) + phase) * h + y) * w + x;
   const seen = new Set();
   const parent = wantPath ? new Map() : null;
   const queue = [];
-  const startKey = keyOf(level.start.x, level.start.y, 0, startMask);
+  const startHasKey = opts.hasKey || keyCells.has(`${from.x},${from.y}`) ? 1 : 0;
+  const phase0 = ((opts.phase0 ?? 0) % phases + phases) % phases;
+  const startKey = keyOf(from.x, from.y, phase0, startMask, startHasKey);
   seen.add(startKey);
-  queue.push({ x: level.start.x, y: level.start.y, phase: 0, mask: startMask, key: startKey });
+  queue.push({ x: from.x, y: from.y, phase: phase0, mask: startMask, hasKey: startHasKey, key: startKey });
   let head = 0;
   const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]];
   while (head < queue.length) {
@@ -101,7 +107,7 @@ export function solveLevel(level, wantPath = false) {
       let k = cur.key;
       while (k !== undefined) {
         const rec = parent.get(k);
-        path.push(rec ? { x: rec.x, y: rec.y, t: rec.t } : { x: level.start.x, y: level.start.y, t: 0 });
+        path.push(rec ? { x: rec.x, y: rec.y, t: rec.t } : { x: from.x, y: from.y, t: phase0 });
         k = rec ? rec.prev : undefined;
       }
       path.reverse();
@@ -125,7 +131,7 @@ export function solveLevel(level, wantPath = false) {
       const ny = baseY + dy;
       const isWaitHere = dx === 0 && dy === 0 && (nx !== cur.x || ny !== cur.y);
       if (isWaitHere) continue;
-      if (!passableAt(level, nx, ny, tNext)) {
+      if (!passableAt(level, nx, ny, tNext, cur.hasKey === 1)) {
         // Waiting inside a gate cell that just closed is allowed; entering it is not.
         const staysPut = nx === cur.x && ny === cur.y;
         if (!staysPut) continue;
@@ -133,11 +139,12 @@ export function solveLevel(level, wantPath = false) {
       let mask = cur.mask;
       const bi = beaconIndex.get(`${nx},${ny}`);
       if (bi !== undefined) mask |= 1 << bi;
-      const key = keyOf(nx, ny, phaseNext, mask);
+      const hasKey = cur.hasKey === 1 || keyCells.has(`${nx},${ny}`) ? 1 : 0;
+      const key = keyOf(nx, ny, phaseNext, mask, hasKey);
       if (seen.has(key)) continue;
       seen.add(key);
       if (parent) parent.set(key, { x: nx, y: ny, t: tNext, prev: cur.key });
-      queue.push({ x: nx, y: ny, phase: phaseNext, mask, key });
+      queue.push({ x: nx, y: ny, phase: phaseNext, mask, hasKey, key });
     }
     if (queue.length > 2_000_000) break;
   }

@@ -10,6 +10,8 @@ export const ACTION_PAUSE = 'pause';
 export const ACTION_CONFIRM = 'confirm';
 export const ACTION_MUTE = 'mute';
 export const ACTION_RESTART = 'restart';
+export const ACTION_FLARE = 'flare';
+export const ACTION_ANCHOR = 'anchor';
 
 const MOVE_KEYS = {
   ArrowLeft: [-1, 0],
@@ -27,7 +29,8 @@ export function createInput(canvas) {
   const edges = new Set();
   const clicks = [];
   const joy = { active: false, id: null, ox: 0, oy: 0, x: 0, y: 0 };
-  let touchMode = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  // Touch controls appear only after a real touch, not on every touchscreen laptop.
+  let touchMode = false;
 
   function canvasPos(clientX, clientY) {
     const rect = canvas.getBoundingClientRect();
@@ -44,6 +47,8 @@ export function createInput(canvas) {
     else if (e.code === 'Escape' || e.code === 'KeyP') edges.add(ACTION_PAUSE);
     else if (e.code === 'KeyM') edges.add(ACTION_MUTE);
     else if (e.code === 'KeyR') edges.add(ACTION_RESTART);
+    else if (e.code === 'KeyF') edges.add(ACTION_FLARE);
+    else if (e.code === 'KeyG') edges.add(ACTION_ANCHOR);
     else if (e.code === 'Enter') edges.add(ACTION_CONFIRM);
   });
   window.addEventListener('keyup', (e) => held.delete(e.code));
