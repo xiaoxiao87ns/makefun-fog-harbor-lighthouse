@@ -100,6 +100,8 @@ function firstUnfinished() {
 }
 
 function handleWorldEvents() {
+  for (const fx of state.fx) renderer.spawnFx(fx, progress.reduceFlicker);
+  state.fx.length = 0;
   for (const ev of state.events) {
     if (ev === 'beacon') {
       audio.play('beacon');
@@ -122,6 +124,10 @@ function handleWorldEvents() {
       clearAt = performance.now() / 1000;
       screen = 'clear';
       announce(`Night complete. ${state.winStats.stars} star(s). See the results panel.`);
+    } else if (ev === 'lose') {
+      audio.play('lose');
+      screen = 'lost';
+      announce(`The storm broke over Night ${state.level.id + 1}. The night is lost; restart to sail again.`);
     } else if (ev === 'oilEmpty') {
       audio.play('lose');
       setMessage('Oil is gone — the beam dims to a ember. Sail by lantern light!', 4);
@@ -170,6 +176,10 @@ audio.setMusicMuted(progress.musicMuted);
     if (id === 'next') startLevel(state.level.id + 1);
     else if (id === 'replay') startLevel(state.level.id);
     else if (id === 'to-select') { screen = 'select'; announce('Choose a night.'); }
+  } else if (screen === 'lost') {
+    if (id === 'restart') startLevel(state.level.id);
+    else if (id === 'to-select') { screen = 'select'; announce('Choose a night.'); }
+    else if (id === 'quit-title') { screen = 'title'; showHelp = false; announce('Back to title.'); }
   }
   if (id && !id.startsWith('toggle') && id !== 'mute-btn') audio.play('click');
 }
@@ -216,6 +226,8 @@ audio.setMusicMuted(progress.musicMuted);
     if (edges.has(ACTION_CONFIRM)) startLevel(firstUnfinished());
   } else if (screen === 'clear') {
     if (edges.has(ACTION_CONFIRM) && state.level.id < LEVEL_CONFIGS.length - 1) startLevel(state.level.id + 1);
+  } else if (screen === 'lost') {
+    if (edges.has(ACTION_CONFIRM) || edges.has(ACTION_RESTART)) startLevel(state.level.id);
   }
 }
 
