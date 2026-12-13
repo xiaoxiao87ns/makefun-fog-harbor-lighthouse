@@ -1,13 +1,24 @@
-// Fog Harbor Lighthouse: Echo Routes entry program (Node 22, standard library only):
+// Fog Harbor Lighthouse — light is your map: 124 nights across 8 floors, 4 modes, 15 mechanisms.
+// Entry program (Node 22, standard library only):
 // the game is this directory's game/ folder — plain static files a desktop browser loads
-// offline (game/index.html and its ES modules under game/src/, no library and no network
+// offline (game/index.html loading game/bundle.js, the classic-script bundle of the
+// ES modules under game/src/, so it also opens from file://; no library and no network
 // request) — and this program hands it in. It copies game/ and screenshots/ from beside this
 // file to /output and writes /output/dossier.json, the summary the judge reads, with the
-// vendored make.fun library. The game: pilot the keeper's boat through twelve fog mazes,
-// lighting beacon buoys under a rotating lighthouse beam, refracting it with bronze mirrors,
-// riding tide gates and a moving ferry bridge, and turning fog wraiths to stone with the
-// light. Its 4 screenshots in screenshots/ (the first by name is the cover) are real renders
-// staged through the game's own ?shot= scenes.
+// vendored make.fun library. The game: 124 NIGHTS ACROSS 8 FLOORS - 4 MODES - 15 MECHANISMS.
+// Pilot the keeper's boat through 124 campaign fog mazes in 8 floors (clear a floor to unlock
+// the next; plus a date-seeded Daily harbor, scaling Endless depths with carrying score, and
+// Time Attack stages at +12 s per beacon), lighting beacon buoys under a rotating lighthouse
+// beam, refracting it with bronze mirrors and splitting it on prism crystals, riding tide
+// gates, a moving ferry bridge, current channels and whirlpools, firing signal flares,
+// dropping anchor wards, lighting braziers for permanent safe water, following the brass
+// compass gold route, fetching the brass key for chain gates, turning red-eyed fog wraiths to
+// stone with the light, and going dark to shake storm crows that hunt in beam-light. The maze
+// fills ~68% of the frame beside a harbor-chart rail (big charted %, goal arithmetic, tools, floor landmark chip; icon legend in the Atlas), under a
+// LIGHT IS YOUR MAP banner and over a tool bar + count strip. Its 4 screenshots in
+// screenshots/ (cover climax, 8-floor Atlas, reward moment, floor settlement) are real renders
+// staged through the game's own ?shot= scenes. All art is procedural (paper grain,
+// watercolor washes, skeletal sail/wraith/crow/beam rigs in game/src/art.js); no image files.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
