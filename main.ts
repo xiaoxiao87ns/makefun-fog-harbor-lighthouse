@@ -1,4 +1,4 @@
-// Fog Harbor Lighthouse （雾港灯塔：回声航线） entry program (Node 22, standard library only):
+// Fog Harbor Lighthouse: Echo Routes entry program (Node 22, standard library only):
 // the game is this directory's game/ folder — plain static files a desktop browser loads
 // offline (game/index.html and its ES modules under game/src/, no library and no network
 // request) — and this program hands it in. It copies game/ and screenshots/ from beside this
